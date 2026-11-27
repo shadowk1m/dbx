@@ -653,12 +653,17 @@ fn sap_hana_jdbc_connection_string(config: &ConnectionConfig, host: &str, port: 
     // the TCP connection dials the local tunnel. No process-wide DNS or hosts
     // file changes, and no certificate-validation bypass.
     if host == "127.0.0.1" && host != config.host {
-        for property in ["sslHostNameInCertificate", "sslSNIHostname"] {
+        // ngdbc uses JDBC property names, not the native client's ssl-prefixed
+        // names. Unknown properties are ignored, leaving loopback as the TLS
+        // identity and causing certificate verification to fail.
+        for property in ["hostNameInCertificate", "sniHostname"] {
             let already_set = params
                 .split(['&', ';'])
                 .any(|part| part.split_once('=').is_some_and(|(key, _)| key.eq_ignore_ascii_case(property)));
             if !already_set {
-                query_parts.push(format!("{property}={}", utf8_percent_encode(&config.host, NON_ALPHANUMERIC)));
+                const HOSTNAME_ENCODING: percent_encoding::AsciiSet =
+                    NON_ALPHANUMERIC.remove(b'.').remove(b'-').remove(b'_').remove(b'~');
+                query_parts.push(format!("{property}={}", utf8_percent_encode(&config.host, &HOSTNAME_ENCODING)));
             }
         }
     }
@@ -1588,28 +1593,55 @@ mod tests {
         let params = agent_connect_params(&cfg, "127.0.0.1", 43123, "TENANT1").unwrap();
         let url = params["connection_string"].as_str().unwrap();
         assert!(url.starts_with("jdbc:sap://127.0.0.1:43123/"));
-        assert!(url.contains("sslHostNameInCertificate=hana%2Eexample%2Ecom"));
-        assert!(url.contains("sslSNIHostname=hana%2Eexample%2Ecom"));
+        assert!(url.contains("hostNameInCertificate=hana.example.com"));
+        assert!(url.contains("sniHostname=hana.example.com"));
+        assert!(!url.contains("sslHostNameInCertificate"));
+        assert!(!url.contains("sslSNIHostname"));
         assert!(url.contains("encrypt=true"));
         assert!(!url.contains("sslValidateCertificate=false"));
+        assert!(!url.contains("validateCertificate=false"));
         assert_eq!(cfg.host, original.host);
         assert_eq!(cfg.url_params, original.url_params);
         let direct = agent_connect_params(&cfg, &cfg.host, cfg.port, "TENANT1").unwrap();
-        assert!(!direct["connection_string"].as_str().unwrap().contains("sslSNIHostname"));
+        assert!(!direct["connection_string"].as_str().unwrap().contains("sniHostname"));
     }
 
     #[test]
     fn sap_hana_tunnel_keeps_explicit_certificate_and_sni_names() {
         let mut cfg = config(DatabaseType::SapHana, None);
         cfg.host = "hana.example.com".into();
-        cfg.url_params =
-            Some("encrypt=true&sslHostNameInCertificate=cert.example.com&sslSNIHostname=sni.example.com".into());
+        cfg.url_params = Some("encrypt=true&hostNameInCertificate=cert.example.com&sniHostname=sni.example.com".into());
         let params = agent_connect_params(&cfg, "127.0.0.1", 43123, "").unwrap();
         let url = params["connection_string"].as_str().unwrap();
-        assert_eq!(url.matches("sslHostNameInCertificate=").count(), 1);
-        assert_eq!(url.matches("sslSNIHostname=").count(), 1);
+        assert_eq!(url.matches("hostNameInCertificate=").count(), 1);
+        assert_eq!(url.matches("sniHostname=").count(), 1);
         assert!(url.contains("cert.example.com"));
         assert!(url.contains("sni.example.com"));
+    }
+
+    #[test]
+    fn sap_hana_tunnel_native_client_properties_do_not_suppress_jdbc_tls_names() {
+        let mut cfg = config(DatabaseType::SapHana, None);
+        cfg.host = "tenant-123.hanacloud.ondemand.com".into();
+        cfg.url_params =
+            Some("encrypt=true&sslHostNameInCertificate=native.example.com&sslSNIHostname=native.example.com".into());
+        let params = agent_connect_params(&cfg, "127.0.0.1", 55471, "").unwrap();
+        let url = params["connection_string"].as_str().unwrap();
+        assert!(url.contains("hostNameInCertificate=tenant-123.hanacloud.ondemand.com"));
+        assert!(url.contains("sniHostname=tenant-123.hanacloud.ondemand.com"));
+    }
+
+    #[test]
+    fn sap_hana_tunnel_respects_jdbc_tls_overrides_case_insensitively() {
+        let mut cfg = config(DatabaseType::SapHana, None);
+        cfg.host = "hana.example.com".into();
+        cfg.url_params = Some("encrypt=true;HOSTNAMEINCERTIFICATE=cert.example.com;SNIHOSTNAME=sni.example.com".into());
+        let params = agent_connect_params(&cfg, "127.0.0.1", 55471, "").unwrap();
+        let url = params["connection_string"].as_str().unwrap();
+        assert!(!url.contains("hostNameInCertificate="));
+        assert!(!url.contains("sniHostname="));
+        assert!(url.contains("HOSTNAMEINCERTIFICATE=cert.example.com"));
+        assert!(url.contains("SNIHOSTNAME=sni.example.com"));
     }
 
     #[test]

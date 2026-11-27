@@ -113,7 +113,7 @@ DBX 会在发送凭据前验证 SSH 主机密钥。已知密钥从系统 `known_
 
 DBX 自动管理相当于 `cf login --sso` 和 `cf ssh APP -N -i INDEX -L 127.0.0.1:LOCAL_PORT:HANA_HOST:HANA_PORT` 的流程。登录和目标选择使用独立的运行时 `CF_HOME`，不会修改终端的 CF 会话。验证码通过标准输入发送给 CLI，不进入命令行参数或保存的连接配置。API TLS 校验和 CF SSH 主机校验保持启用。
 
-HANA 驱动连接临时的本机回环端点。若未显式配置，DBX 会通过 HANA 的 `sslHostNameInCertificate` 和 `sslSNIHostname` 参数保留原始主机名，以维护证书校验和 SNI，而不修改系统 hosts 文件或全局 DNS。断开连接时关闭转发并释放本地端口。后端运行期间复用有效的 CF 会话，认证过期后重新提示 SSO 登录；后端正常退出时删除私有 CF 会话文件。
+HANA 驱动连接临时的本机回环端点。若未显式配置，DBX 会通过 HANA JDBC 的 `hostNameInCertificate` 和 `sniHostname` 参数保留原始主机名，以维护证书校验和 SNI，而不修改系统 hosts 文件或全局 DNS。断开连接时关闭转发并释放本地端口。后端运行期间复用有效的 CF 会话，认证过期后重新提示 SSO 登录；后端正常退出时删除私有 CF 会话文件。
 
 <Callout type="info">目前仅支持 SAP HANA，且 Cloud Foundry SSH 必须是唯一启用的传输层，不支持局域网访问或动态 SOCKS5 转发。独立 SSH 测试仅验证 CF SSH 权限，HANA 的实际可达性请使用数据库连接测试验证。</Callout>
 
