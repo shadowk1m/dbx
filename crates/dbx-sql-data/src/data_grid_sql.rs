@@ -45,6 +45,13 @@ const DATA_GRID_COLUMN_DISTINCT_VALUES_MAX_LIMIT: usize = 1000;
 const KEYLESS_GUARD_COUNT_ALIAS: &str = "dbx_keyless_row_matches";
 const KEYLESS_AMBIGUOUS_ROW_ERROR: &str = "Cannot safely update or delete this row: the table has no primary key, so the row is identified by matching every column value, and more than one row in the table matches that condition. Add a primary key or unique index, or make the rows distinguishable, before editing.";
 const KEYLESS_UNIDENTIFIABLE_ROW_ERROR: &str = "Cannot safely update or delete this row: the table has no primary key and none of the result columns map to a table column, so there is no condition that can target a single row. Add a primary key, or edit the table directly, before saving.";
+/// ClickHouse has no unique constraints: `system.tables.primary_key` is only the
+/// sorting key the mutation reads, and many rows can share it (a MergeTree with
+/// `ORDER BY tuple()` has none at all). A key-based predicate can therefore
+/// address a whole block of rows — the exact "delete one row, lose the filtered
+/// set" report behind #15206 — so every ClickHouse predicate is verified to
+/// match a single row before the mutation runs.
+const CLICKHOUSE_NON_UNIQUE_KEY_ERROR: &str = "Cannot safely update or delete this row: ClickHouse identifies rows by its sorting key, which is not unique, and more than one row matches the condition Dbx generated. Narrow the result set, or run your own ALTER TABLE ... DELETE/UPDATE statement, before editing.";
 const POSTGRES_CTID_UNIDENTIFIABLE_ROW_ERROR: &str = "Cannot safely update or delete this PostgreSQL row because its hidden row identifier is missing or invalid. Refresh the table data before saving.";
 const POSTGRES_CTID_STALE_ROW_ERROR: &str = "Cannot safely update or delete this PostgreSQL row: it no longer matches the physical row that was loaded. Another session may have changed or deleted it. Refresh the table data and try again.";
 /// Dameng rejects every comparison against its binary LOB types with
@@ -235,6 +242,8 @@ pub enum DataGridContextFilterMode {
     IsNotBlank,
     Like,
     NotLike,
+    Ilike,
+    NotIlike,
     BeginsWith,
     EndsWith,
     NotBeginsWith,
@@ -254,6 +263,11 @@ fn supports_data_grid_context_filter_mode(
     mode: DataGridContextFilterMode,
 ) -> bool {
     if database_type == Some(DatabaseType::VictoriaMetrics) {
+        return false;
+    }
+    if matches!(mode, DataGridContextFilterMode::Ilike | DataGridContextFilterMode::NotIlike)
+        && !is_postgres_like_pattern_database(database_type)
+    {
         return false;
     }
     !matches!(
@@ -622,6 +636,7 @@ pub fn build_data_grid_copy_update_statements(options: DataGridCopyUpdateStateme
 
 pub fn build_data_grid_copy_insert_statement(options: DataGridCopyInsertStatementOptions) -> Option<String> {
     build_data_grid_copy_insert_statement_with_formatters(
+        "INSERT",
         options,
         |reference| reference,
         format_grid_copy_insert_sql_literal_with_spatial,
@@ -629,15 +644,17 @@ pub fn build_data_grid_copy_insert_statement(options: DataGridCopyInsertStatemen
 }
 
 pub(crate) fn build_data_grid_copy_insert_statement_with_formatters(
+    insert_keyword: &str,
     options: DataGridCopyInsertStatementOptions,
     format_reference: impl Fn(String) -> String,
     format_literal: impl Fn(&Value, Option<DatabaseType>, Option<&DataGridColumnInfo>, Option<&str>, Option<u32>) -> String,
 ) -> Option<String> {
-    build_data_grid_copy_insert_statements_with_formatters(options, format_reference, format_literal)
+    build_data_grid_copy_insert_statements_with_formatters(insert_keyword, options, format_reference, format_literal)
         .map(|statements| statements.join("\n"))
 }
 
 pub(crate) fn build_data_grid_copy_insert_statements_with_formatters(
+    insert_keyword: &str,
     options: DataGridCopyInsertStatementOptions,
     format_reference: impl Fn(String) -> String,
     format_literal: impl Fn(&Value, Option<DatabaseType>, Option<&DataGridColumnInfo>, Option<&str>, Option<u32>) -> String,
@@ -819,7 +836,7 @@ pub(crate) fn build_data_grid_copy_insert_statements_with_formatters(
         value_rows
             .iter()
             .map(|values| {
-                let sql = format!("INSERT INTO {table} ({columns}) VALUES {values}");
+                let sql = format!("{insert_keyword} INTO {table} ({columns}) VALUES {values}");
                 if options.database_type == Some(DatabaseType::OceanbaseOracle) {
                     data_grid_statement(options.database_type, sql)
                 } else {
@@ -829,7 +846,7 @@ pub(crate) fn build_data_grid_copy_insert_statements_with_formatters(
             .collect::<Vec<_>>()
     } else {
         vec![format!(
-            "INSERT INTO {table} ({columns}) VALUES{}{};",
+            "{insert_keyword} INTO {table} ({columns}) VALUES{}{};",
             if value_rows.len() == 1 { " " } else { "\n" },
             value_rows.join(",\n")
         )]
@@ -911,6 +928,18 @@ pub fn build_data_grid_context_filter_condition(options: DataGridContextFilterCo
         DataGridContextFilterMode::NotLike => Some(data_grid_like_condition(
             &like_column,
             "NOT LIKE",
+            data_grid_like_pattern(value, DataGridLikeTemplate::Contains, options.database_type),
+            options.database_type,
+        )),
+        DataGridContextFilterMode::Ilike => Some(data_grid_like_condition(
+            &like_column,
+            "ILIKE",
+            data_grid_like_pattern(value, DataGridLikeTemplate::Contains, options.database_type),
+            options.database_type,
+        )),
+        DataGridContextFilterMode::NotIlike => Some(data_grid_like_condition(
+            &like_column,
+            "NOT ILIKE",
             data_grid_like_pattern(value, DataGridLikeTemplate::Contains, options.database_type),
             options.database_type,
         )),
@@ -1878,8 +1907,12 @@ fn build_data_grid_save_statements(
     // physical row, so its guard must match exactly one row rather than "at most one".
     let postgres_ctid_locator = is_postgres_ctid_primary_keys(options.database_type, &options.table_meta.primary_keys)
         && find_column_index(options.database_type, &save_columns, DBX_ROWID_COLUMN).is_some();
-    let guards_keyless_predicates =
-        (primary_key_set.is_empty() && uses_keyless_row_predicate(options.database_type)) || postgres_ctid_locator;
+    // ClickHouse is guarded even when it reports a "primary key": that metadata
+    // is the non-unique sorting key, so a key-based predicate can still match a
+    // whole block of rows.
+    let guards_keyless_predicates = (primary_key_set.is_empty() && uses_keyless_row_predicate(options.database_type))
+        || postgres_ctid_locator
+        || options.database_type == Some(DatabaseType::ClickHouse);
     let mut guarded_predicates: Vec<GuardedPredicate> = Vec::new();
     let guard_predicate = |predicate: &str, guarded: &mut Vec<GuardedPredicate>| {
         if !guards_keyless_predicates || predicate.trim().is_empty() {
@@ -2096,7 +2129,11 @@ fn build_data_grid_save_statements(
         sql: format!("SELECT COUNT(*) AS {KEYLESS_GUARD_COUNT_ALIAS} FROM {table} WHERE ({})", predicate.sql),
         max_matched_rows: 1,
         min_matched_rows: u32::from(predicate.requires_match),
-        message: KEYLESS_AMBIGUOUS_ROW_ERROR.to_string(),
+        message: if options.database_type == Some(DatabaseType::ClickHouse) {
+            CLICKHOUSE_NON_UNIQUE_KEY_ERROR.to_string()
+        } else {
+            KEYLESS_AMBIGUOUS_ROW_ERROR.to_string()
+        },
         min_message: predicate.requires_match.then(|| POSTGRES_CTID_STALE_ROW_ERROR.to_string()),
     }));
 
@@ -3081,7 +3118,7 @@ pub fn format_grid_sql_literal_with_spatial(
     } else {
         let escaped_text = literal_text.replace('\\', "\\\\").replace('\'', "''");
         match grid_sub_control_escape(database_type) {
-            Some(escape) => escape_grid_sub_control(&escaped_text, escape),
+            Some(escape) => escape_grid_control_chars(&escaped_text, escape),
             None => escaped_text,
         }
     };
@@ -3116,15 +3153,23 @@ fn grid_sub_control_escape(database_type: Option<DatabaseType>) -> Option<GridSu
     }
 }
 
-fn escape_grid_sub_control(text: &str, escape: GridSubControlEscape) -> String {
-    if !text.contains(['\u{1a}', '\0']) {
+fn escape_grid_control_chars(text: &str, escape: GridSubControlEscape) -> String {
+    let escape_line_endings = escape == GridSubControlEscape::BackslashZ;
+    if !text.contains(['\u{1a}', '\0']) && !(escape_line_endings && text.contains(['\r', '\n'])) {
         return text.to_string();
     }
     let sub_control = match escape {
         GridSubControlEscape::BackslashZ => "\\Z",
         GridSubControlEscape::Hex => "\\x1a",
     };
-    text.replace('\0', "\\0").replace('\u{1a}', sub_control)
+    let escaped = text.replace('\0', "\\0").replace('\u{1a}', sub_control);
+    if escape_line_endings {
+        // MySQL SQL literals may be copied through an editor that normalizes
+        // CR/LF. Escape data line endings just like the database export path.
+        escaped.replace('\r', "\\r").replace('\n', "\\n")
+    } else {
+        escaped
+    }
 }
 
 fn postgres_json_array_element_type(
@@ -5206,6 +5251,7 @@ fn uses_keyless_row_predicate(database_type: Option<DatabaseType>) -> bool {
                 | DatabaseType::Sundb
                 | DatabaseType::Databend
                 | DatabaseType::Hive
+                | DatabaseType::ClickHouse
                 | DatabaseType::Iris
         )
     )
@@ -7147,6 +7193,63 @@ mod tests {
     }
 
     #[test]
+    fn mysql_copy_statements_escape_text_line_endings() {
+        let table_meta = DataGridTableMeta {
+            catalog: None,
+            database: None,
+            schema: None,
+            table_name: "notes".to_string(),
+            primary_keys: vec!["id".to_string()],
+            columns: Some(vec![column("id", "int", false, None), column("text", "TEXT", true, None)]),
+        };
+        let columns = vec!["id".to_string(), "text".to_string()];
+        let rows = vec![vec![json!(1), json!("a\rb\nc\r\nd\0e\u{1a}f\\r'")], vec![json!(2), json!("plain text")]];
+        let insert = build_data_grid_copy_insert_statement(DataGridCopyInsertStatementOptions {
+            database_type: Some(DatabaseType::Mysql),
+            identifier_quote: None,
+            table_meta: Some(table_meta.clone()),
+            columns: columns.clone(),
+            column_types: None,
+            source_columns: None,
+            rows: rows.clone(),
+            primary_key_mode: DataGridPrimaryKeyMode::Include,
+            include_computed_columns: false,
+            include_database_name: false,
+            insert_mode: DataGridCopyInsertMode::Merged,
+            spatial_columns: None,
+            spatial_values: None,
+        });
+        assert_eq!(
+            insert.as_deref(),
+            Some(concat!(
+                "INSERT INTO `notes` (`id`, `text`) VALUES\n",
+                r"(1, 'a\rb\nc\r\nd\0e\Zf\\r'''),",
+                "\n",
+                "(2, 'plain text');"
+            ))
+        );
+
+        let updates = build_data_grid_copy_update_statements(DataGridCopyUpdateStatementOptions {
+            database_type: Some(DatabaseType::Mysql),
+            identifier_quote: None,
+            table_meta,
+            columns,
+            source_columns: None,
+            rows,
+            include_database_name: false,
+            spatial_columns: None,
+            spatial_values: None,
+        });
+        assert_eq!(
+            updates,
+            vec![
+                r"UPDATE `notes` SET `text` = 'a\rb\nc\r\nd\0e\Zf\\r''' WHERE `id` = 1;",
+                "UPDATE `notes` SET `text` = 'plain text' WHERE `id` = 2;",
+            ]
+        );
+    }
+
+    #[test]
     fn mysql_text_columns_keep_prefixed_hex_strings_quoted() {
         assert_eq!(
             format_grid_sql_literal(
@@ -7604,6 +7707,45 @@ mod tests {
             .as_deref(),
             Some("\"update_date\"::text NOT LIKE '12~_8%' ESCAPE '~'")
         );
+    }
+
+    #[test]
+    fn builds_case_insensitive_contains_filters_for_postgres_like_databases() {
+        let condition = |database_type: Option<DatabaseType>, mode: DataGridContextFilterMode, data_type: &str| {
+            build_data_grid_context_filter_condition(DataGridContextFilterConditionOptions {
+                database_type,
+                identifier_quote: None,
+                column_name: "status".to_string(),
+                mode,
+                value: json!("Act_ve"),
+                values: Vec::new(),
+                end_value: None,
+                column_info: Some(column("status", data_type, true, None)),
+            })
+        };
+
+        assert_eq!(
+            condition(Some(DatabaseType::Postgres), DataGridContextFilterMode::Ilike, "varchar").as_deref(),
+            Some("\"status\" ILIKE '%Act~_ve%' ESCAPE '~'")
+        );
+        assert_eq!(
+            condition(Some(DatabaseType::Postgres), DataGridContextFilterMode::NotIlike, "varchar").as_deref(),
+            Some("\"status\" NOT ILIKE '%Act~_ve%' ESCAPE '~'")
+        );
+        // Non-textual columns are cast, as they are for LIKE.
+        assert_eq!(
+            condition(Some(DatabaseType::Postgres), DataGridContextFilterMode::Ilike, "uuid").as_deref(),
+            Some("\"status\"::text ILIKE '%Act~_ve%' ESCAPE '~'")
+        );
+        // Targets without ILIKE get no condition instead of invalid SQL.
+        for database_type in [None, Some(DatabaseType::Mysql), Some(DatabaseType::Sqlite)] {
+            for mode in [DataGridContextFilterMode::Ilike, DataGridContextFilterMode::NotIlike] {
+                assert_eq!(condition(database_type, mode, "varchar"), None);
+            }
+        }
+        // The frontend sends and receives these exact mode names.
+        assert_eq!(serde_json::to_value(DataGridContextFilterMode::Ilike).unwrap(), json!("ilike"));
+        assert_eq!(serde_json::to_value(DataGridContextFilterMode::NotIlike).unwrap(), json!("not-ilike"));
     }
 
     /// TDengine rejects `LIKE ... ESCAPE`, and ClickHouse only added the clause in
@@ -12399,17 +12541,22 @@ mod tests {
             columns: vec!["id".to_string(), "name".to_string()],
             source_columns: None,
             rows: vec![vec![json!(2), json!("Ada")]],
-            dirty_rows: vec![(0, vec![(1, json!("111\n222"))])],
+            dirty_rows: vec![(0, vec![(1, json!("111\r\n222\r333\n444"))])],
             deleted_rows: vec![],
             new_rows: vec![],
             include_database_name: false,
         });
 
         assert_eq!(result.validation_error, None);
-        assert_eq!(result.statements, vec!["UPDATE `employees` SET `name` = '111\n222' WHERE `id` = 2;"]);
+        assert_eq!(
+            result.statements,
+            vec!["UPDATE `employees` SET `name` = '111\\r\\n222\\r333\\n444' WHERE `id` = 2;"]
+        );
         assert_eq!(
             result.rollback_statements,
-            vec!["UPDATE `employees` SET `name` = 'Ada' WHERE `id` = 2 AND BINARY `name` = '111\n222';"]
+            vec![
+                "UPDATE `employees` SET `name` = 'Ada' WHERE `id` = 2 AND BINARY `name` = '111\\r\\n222\\r333\\n444';"
+            ]
         );
     }
 
@@ -12926,6 +13073,51 @@ mod tests {
             ]
         );
         assert!(result.rollback_statements.is_empty());
+        // The sorting key is not unique, so the same key predicate is verified
+        // to match a single row before the mutation runs (#15206).
+        assert_eq!(result.keyless_guards.len(), 1);
+        assert_eq!(
+            result.keyless_guards[0].sql,
+            "SELECT COUNT(*) AS dbx_keyless_row_matches FROM `people` WHERE (`id` = 1)"
+        );
+        assert_eq!(result.keyless_guards[0].max_matched_rows, 1);
+        assert_eq!(result.keyless_guards[0].message, CLICKHOUSE_NON_UNIQUE_KEY_ERROR);
+    }
+
+    #[test]
+    fn clickhouse_keyless_delete_matches_every_column_and_is_guarded() {
+        // Regression test for https://github.com/t8y2/dbx/issues/15206: without
+        // primary-key metadata the old code produced `DELETE WHERE ;`, and with
+        // a non-unique sorting key it could delete a whole block of rows.
+        let result = prepare_data_grid_save(DataGridSaveStatementOptions {
+            database_type: Some(DatabaseType::ClickHouse),
+            identifier_quote: None,
+            server_version: None,
+            table_meta: DataGridTableMeta {
+                catalog: None,
+                database: None,
+                schema: Some("default".to_string()),
+                table_name: "people".to_string(),
+                primary_keys: vec![],
+                columns: Some(vec![column("id", "UInt64", false, None), column("name", "String", true, None)]),
+            },
+            columns: vec!["id".to_string(), "name".to_string()],
+            source_columns: None,
+            rows: vec![vec![json!(1), json!("Ada")], vec![json!(2), json!("Grace")]],
+            dirty_rows: vec![],
+            deleted_rows: vec![0],
+            new_rows: vec![],
+            include_database_name: false,
+        });
+
+        assert_eq!(result.validation_error, None);
+        assert_eq!(result.statements, vec!["ALTER TABLE `people` DELETE WHERE `id` = 1 AND `name` = 'Ada';"]);
+        assert_eq!(result.keyless_guards.len(), 1);
+        assert_eq!(
+            result.keyless_guards[0].sql,
+            "SELECT COUNT(*) AS dbx_keyless_row_matches FROM `people` WHERE (`id` = 1 AND `name` = 'Ada')"
+        );
+        assert_eq!(result.keyless_guards[0].message, CLICKHOUSE_NON_UNIQUE_KEY_ERROR);
     }
 
     #[test]

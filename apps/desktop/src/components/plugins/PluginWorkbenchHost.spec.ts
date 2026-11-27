@@ -8,6 +8,9 @@ const mocks = vi.hoisted(() => ({
   readPluginUiEntry: vi.fn(),
   readPluginUiAsset: vi.fn(),
   subscribePluginEvents: vi.fn(),
+  subscribeHostObservations: vi.fn(),
+  setPluginObservationInterest: vi.fn(),
+  clearPluginObservationInterest: vi.fn(),
   repushPluginConnection: vi.fn(),
   reopenPluginConnection: vi.fn(),
   openDroppedPluginLocalFiles: vi.fn(),
@@ -32,6 +35,9 @@ vi.mock("@/lib/backend/api", () => ({
   readPluginUiEntry: mocks.readPluginUiEntry,
   readPluginUiAsset: mocks.readPluginUiAsset,
   subscribePluginEvents: mocks.subscribePluginEvents,
+  subscribeHostObservations: mocks.subscribeHostObservations,
+  setPluginObservationInterest: mocks.setPluginObservationInterest,
+  clearPluginObservationInterest: mocks.clearPluginObservationInterest,
 }));
 vi.mock("@/lib/backend/tauriRuntime", () => ({ isTauriRuntime: mocks.isTauriRuntime }));
 vi.mock("@/lib/common/clipboard", () => ({ copyToClipboard: vi.fn() }));
@@ -56,6 +62,7 @@ vi.mock("@/stores/queryStore", () => ({
 }));
 vi.mock("vue-i18n", () => ({ useI18n: () => ({ locale: ref("en"), t: (key: string) => key }) }));
 
+import { PLUGIN_CONNECTION_EDITOR } from "@/lib/connection/pluginConnectionEdit";
 import { clearPluginUiHtmlCache } from "@/lib/plugins/pluginUiHtmlCache";
 import PluginWorkbenchHost from "./PluginWorkbenchHost.vue";
 
@@ -95,6 +102,9 @@ describe("PluginWorkbenchHost initialization", () => {
     vi.stubGlobal("getComputedStyle", () => Object.assign([], { getPropertyValue: () => "" }));
     mocks.readPluginUiEntry.mockResolvedValue({ dataBase64: btoa("<!doctype html><html><body></body></html>"), contentType: "text/html" });
     mocks.subscribePluginEvents.mockResolvedValue(vi.fn());
+    mocks.subscribeHostObservations.mockResolvedValue(vi.fn());
+    mocks.setPluginObservationInterest.mockResolvedValue(undefined);
+    mocks.clearPluginObservationInterest.mockResolvedValue(undefined);
     mocks.closePluginLocalFile.mockResolvedValue(undefined);
     mocks.repushPluginConnection.mockReset().mockResolvedValue(undefined);
     mocks.reopenPluginConnection.mockResolvedValue(undefined);
@@ -124,6 +134,36 @@ describe("PluginWorkbenchHost initialization", () => {
     postMessage.mockClear();
     return { frame: frame!, postMessage, ready };
   }
+
+  it("registers observation interest only for plugins that declare host.observe", async () => {
+    mocks.isTauriRuntime.mockReturnValue(true);
+
+    const observer: InstalledPlugin = {
+      manifest: { ...plugin.manifest, permissions: ["host.observe:queries"] },
+      compatibility: { compatible: true },
+    };
+    app = createApp(PluginWorkbenchHost, { plugin: observer, contribution, context: { connectionId: "connection" } });
+    app.mount(root);
+    await flushWorkbenchLoad();
+
+    expect(mocks.setPluginObservationInterest).toHaveBeenCalledTimes(1);
+    const [ownerId, pluginId] = mocks.setPluginObservationInterest.mock.calls[0] as [string, string];
+    expect(ownerId.startsWith("plugin-workbench:sample:")).toBe(true);
+    expect(pluginId).toBe("sample");
+    expect(mocks.subscribeHostObservations).toHaveBeenCalledTimes(1);
+
+    app.unmount();
+    app = undefined;
+    // The bus may not keep building payloads for a closed workbench.
+    expect(mocks.clearPluginObservationInterest).toHaveBeenCalledWith(ownerId);
+  });
+
+  it("skips observation wiring for plugins without host.observe", async () => {
+    mocks.isTauriRuntime.mockReturnValue(true);
+    await mountHost();
+    expect(mocks.setPluginObservationInterest).not.toHaveBeenCalled();
+    expect(mocks.subscribeHostObservations).not.toHaveBeenCalled();
+  });
 
   it("passes the packaged module URL and existing asset CSP into srcdoc", async () => {
     mocks.isTauriRuntime.mockReturnValue(true);
@@ -414,6 +454,29 @@ describe("PluginWorkbenchHost initialization", () => {
       getBoundingClientRect.mockRestore();
       elementFromPoint.mockRestore();
     }
+  });
+
+  it("routes field discovery and edit requests to the injected editor", async () => {
+    const pluginWithEdit = { ...plugin, manifest: { ...plugin.manifest, permissions: ["host.connections:edit"] } };
+    const fields = [{ key: "name", type: "text", maxLength: 256, allowEmpty: false }] as const;
+    const editor = { getFields: vi.fn(() => [...fields]), openEdit: vi.fn() };
+    app = createApp(PluginWorkbenchHost, { plugin: pluginWithEdit, contribution, context: { connectionId: "conn-mysql" } });
+    app.provide(PLUGIN_CONNECTION_EDITOR, editor);
+    app.mount(root);
+    await flushWorkbenchLoad();
+    const target = root.querySelector("iframe")!.contentWindow!;
+    const postMessage = vi.spyOn(target, "postMessage").mockImplementation(() => {});
+
+    function request(method: string, params: unknown) {
+      window.dispatchEvent(new MessageEvent("message", { source: target, data: { source: "dbx-plugin", version: 1, type: "request", id: method, method, params } }));
+    }
+    request("host.getConnectionEditFields", { connectionId: "conn-mysql" });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "host.getConnectionEditFields", result: fields }), "*"));
+    expect(editor.getFields).toHaveBeenCalledExactlyOnceWith("conn-mysql");
+
+    request("host.openConnectionEdit", { connectionId: "conn-mysql" });
+    await vi.waitFor(() => expect(postMessage).toHaveBeenCalledWith(expect.objectContaining({ id: "host.openConnectionEdit", result: { opened: true } }), "*"));
+    expect(editor.openEdit).toHaveBeenCalledExactlyOnceWith({ connectionId: "conn-mysql", fields: {} });
   });
 
   it("serves all connections with connected status when plugin has host.connections:read", async () => {
